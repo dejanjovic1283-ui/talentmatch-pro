@@ -201,6 +201,7 @@ from session_service import (
 )
 from storage import upload_pdf_to_firebase
 from usage_service import ensure_analysis_allowed, get_user_usage
+from raiffeisen_api import create_raiffeisen_router
 
 
 STARTUP_CONFIGURATION = validate_startup_configuration(logger)
@@ -970,7 +971,7 @@ def get_rate_limit_rule(path: str, method: str) -> RateLimitRule | None:
     if path in public_unlimited_paths or path.startswith("/docs/") or path.startswith("/redoc/"):
         return None
 
-    if path in {"/billing/webhook", "/paypal/webhook"}:
+    if path in {"/billing/webhook", "/paypal/webhook", "/billing/raiffeisen/notify"}:
         return RateLimitRule(
             name="webhook",
             requests=get_positive_int_env("RATE_LIMIT_WEBHOOK_REQUESTS", 120),
@@ -1003,6 +1004,7 @@ def get_rate_limit_rule(path: str, method: str) -> RateLimitRule | None:
         "/billing/create-checkout",
         "/billing/create-portal",
         "/billing/demo-upgrade",
+        "/billing/raiffeisen/orders",
     }
     if path in billing_paths:
         return RateLimitRule(
@@ -1424,6 +1426,12 @@ def recover_recruiter_jobs() -> None:
 
 
 app = FastAPI(title="TalentMatch Pro API", version="0.1.0")
+app.include_router(
+    create_raiffeisen_router(
+        database_dependency=get_db,
+        admin_dependency=get_current_admin,
+    )
+)
 
 
 @app.on_event("startup")
