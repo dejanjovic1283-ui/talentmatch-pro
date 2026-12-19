@@ -618,6 +618,7 @@ def _nav() -> None:
             "pages/admin_analytics.py",
             label=f"📊 {c('admin_analytics')}",
         )
+        st.page_link("pages/bank_test.py", label="🏦 Bank Test")
 
     _section(c("company"))
     st.page_link("pages/about.py", label=f"ℹ {t('navigation.about')}")

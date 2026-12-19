@@ -202,6 +202,7 @@ from session_service import (
 from storage import upload_pdf_to_firebase
 from usage_service import ensure_analysis_allowed, get_user_usage
 from raiffeisen_api import create_raiffeisen_router
+from raiffeisen_web import is_raiffeisen_browser_path
 
 
 STARTUP_CONFIGURATION = validate_startup_configuration(logger)
@@ -776,11 +777,15 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         )
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
-        response.headers["Content-Security-Policy"] = (
+        default_csp = (
             get_docs_content_security_policy()
             if is_docs_route
             else get_api_content_security_policy()
         )
+        if is_raiffeisen_browser_path(request_path):
+            response.headers.setdefault("Content-Security-Policy", default_csp)
+        else:
+            response.headers["Content-Security-Policy"] = default_csp
 
         if should_enable_hsts():
             response.headers["Strict-Transport-Security"] = (
@@ -1430,6 +1435,8 @@ app.include_router(
     create_raiffeisen_router(
         database_dependency=get_db,
         admin_dependency=get_current_admin,
+        public_api_url_provider=get_public_api_url,
+        frontend_url_provider=get_frontend_url,
     )
 )
 
