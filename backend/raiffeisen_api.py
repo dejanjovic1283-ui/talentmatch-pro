@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import lru_cache
+import logging
 from pathlib import Path as FilePath
 import re
 from secrets import compare_digest
@@ -25,7 +26,7 @@ from raiffeisen_config import (
     RaiffeisenRuntime,
     load_raiffeisen_runtime,
 )
-from raiffeisen_gateway import TEST_GATEWAY_URL
+from raiffeisen_gateway import RaiffeisenProtocolError, TEST_GATEWAY_URL
 from raiffeisen_models import RaiffeisenOrder
 from raiffeisen_service import (
     RaiffeisenOrderConflict,
@@ -48,6 +49,48 @@ from raiffeisen_web import (
 MAX_NOTIFY_BODY_BYTES = 8192
 MAX_BROWSER_RETURN_BYTES = 8192
 ASSET_DIRECTORY = FilePath(__file__).resolve().parent / "static" / "raiffeisen"
+_NOTIFY_LOGGER = logging.getLogger("talentmatch.raiffeisen")
+_NOTIFY_DIAGNOSTIC_FIELDS = (
+    "MerchantID", "TerminalID", "OrderID", "Delay", "PurchaseTime",
+    "TotalAmount", "AltTotalAmount", "Currency", "AltCurrency", "XID",
+    "SD", "TranCode", "ApprovalCode", "Signature", "UPCToken", "UPCTokenExp",
+)
+_NOTIFY_REJECTION_CODES = {
+    f"{problem} {name}.": f"{problem.lower()}_{name}"
+    for problem in ("Missing", "Duplicate", "Invalid")
+    for name in _NOTIFY_DIAGNOSTIC_FIELDS
+}
+_NOTIFY_REJECTION_CODES.update({
+    "Too many notification fields.": "too_many_fields",
+    "Invalid notification fields.": "invalid_fields",
+    "Notification merchant or terminal mismatch.": "merchant_or_terminal_mismatch",
+    "Notification currency mismatch.": "currency_mismatch",
+    "Invalid notification signature.": "invalid_signature",
+    "AltTotalAmount must be positive.": "invalid_alt_amount",
+})
+
+
+def _notify_rejection_code(error: ValueError) -> str:
+    """Return a fixed diagnostic code, never arbitrary exception text."""
+    if isinstance(error, UnicodeError):
+        return "invalid_encoding"
+    if isinstance(error, RaiffeisenProtocolError):
+        return _NOTIFY_REJECTION_CODES.get(str(error), "invalid_protocol_message")
+    if type(error) is ValueError and error.args == ("Max number of fields exceeded",):
+        return "too_many_fields"
+    return "invalid_form"
+
+
+def _notify_field_lengths(pairs: list[tuple[str, str]] | None) -> str:
+    """Summarize lengths of allowlisted fields without logging any values."""
+    if pairs is None:
+        return "unparsed"
+    summary = []
+    for name in _NOTIFY_DIAGNOSTIC_FIELDS:
+        lengths = [str(len(value)) for key, value in pairs if key == name]
+        if lengths:
+            summary.append(name + ":" + "+".join(lengths))
+    return ",".join(summary) or "none"
 
 
 class TestOrderRequest(BaseModel):
@@ -143,8 +186,10 @@ def _return_order_id(query: bytes, body: bytes = b"") -> str | None:
 
 
 def _process_notify(
-    body: bytes, db: Session, runtime: RaiffeisenRuntime
+    body: bytes, db: Session, runtime: RaiffeisenRuntime,
+    request_id: str | None = None,
 ) -> PlainTextResponse:
+    pairs: list[tuple[str, str]] | None = None
     try:
         pairs = parse_qsl(
             body.decode("utf-8"),
@@ -154,7 +199,24 @@ def _process_notify(
             max_num_fields=128,
         )
         notification = runtime.protocol.verify_notification(pairs)
-    except ValueError:
+    except ValueError as error:
+        safe_request_id = (
+            request_id
+            if isinstance(request_id, str)
+            and re.fullmatch(r"[A-Za-z0-9._-]{8,128}", request_id, re.ASCII)
+            else None
+        )
+        _NOTIFY_LOGGER.warning(
+            "RAIFFEISEN_NOTIFY_REJECTED reason=%s field_lengths=%s",
+            _notify_rejection_code(error), _notify_field_lengths(pairs),
+            extra={
+                "event": "raiffeisen_notify_rejected",
+                "request_id": safe_request_id,
+                "method": "POST",
+                "path": "/billing/raiffeisen/notify",
+                "status_code": 400,
+            },
+        )
         return PlainTextResponse(
             "Invalid notification.\n", status_code=400,
             headers={"Cache-Control": "no-store"},
@@ -332,6 +394,9 @@ def create_raiffeisen_router(
             if len(body) + len(chunk) > MAX_NOTIFY_BODY_BYTES:
                 return PlainTextResponse("Notification is too large.\n", status_code=413)
             body.extend(chunk)
-        return await run_in_threadpool(_process_notify, bytes(body), db, runtime)
+        return await run_in_threadpool(
+            _process_notify, bytes(body), db, runtime,
+            request_id=getattr(request.state, "request_id", None),
+        )
 
     return router
